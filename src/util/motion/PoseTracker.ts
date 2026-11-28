@@ -330,16 +330,20 @@ export class PoseTracker {
       let lm = { ...rawWorld3D[i] };
 
       const visibility = raw2D[i]?.visibility ?? lm.visibility ?? 1.0;
-      if (visibility < 0.30 && this.prevWorldLandmarks && this.prevWorldLandmarks[i]) {
-        if (this.lowConfidenceHoldCount[i] < 2) {
-          // Hold previous valid landmark for max 2 frames
-          lm = { ...this.prevWorldLandmarks[i] };
-          this.lowConfidenceHoldCount[i]++;
-        } else {
-          // Accept raw position after 2 frames to avoid freezing
-          this.lowConfidenceHoldCount[i] = 0;
-        }
+      const isIn2DViewport =
+        raw2D[i] &&
+        raw2D[i].x >= 0.02 &&
+        raw2D[i].x <= 0.98 &&
+        raw2D[i].y >= 0.02 &&
+        raw2D[i].y <= 0.98;
+      const effectiveVis = isIn2DViewport ? visibility : 0.0;
+
+      if (effectiveVis < 0.50 && this.prevWorldLandmarks && this.prevWorldLandmarks[i]) {
+        // Hold previous valid landmark when joint is occluded or outside camera frame so hallucinated off-screen coordinates do not cause ghost movements
+        lm = { ...this.prevWorldLandmarks[i], visibility: effectiveVis };
+        this.lowConfidenceHoldCount[i]++;
       } else {
+        lm.visibility = effectiveVis;
         this.lowConfidenceHoldCount[i] = 0;
       }
 
@@ -370,7 +374,8 @@ export class PoseTracker {
     const safeDt = Math.max(0.008, dt);
 
     for (let i = 0; i < filteredPositions.length; i++) {
-      filteredPositions[i].visibility = sanitizedWorld3D[i]?.visibility ?? 1.0;
+      const jointVis = sanitizedWorld3D[i]?.visibility ?? 1.0;
+      filteredPositions[i].visibility = jointVis;
       const v = velocities[i];
       if (v) {
         const planarSpeed = Math.hypot(v.x, v.y);
@@ -386,7 +391,12 @@ export class PoseTracker {
           sanitizedWorld3D[i].y >= worldHipMidY + 0.10 &&
           raw2DSpeed < 0.22;
 
-        if (planarSpeed < 0.18 || (this.trackingMode === 'webcam' && raw2DSpeed < 0.11) || isHangingAtHip) {
+        if (
+          jointVis < 0.50 ||
+          planarSpeed < 0.18 ||
+          (this.trackingMode === 'webcam' && raw2DSpeed < 0.11) ||
+          isHangingAtHip
+        ) {
           v.x = 0;
           v.y = 0;
           v.z = 0;

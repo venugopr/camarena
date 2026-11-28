@@ -193,6 +193,21 @@ export class BadmintonScene implements IGameScene {
 
   // Serve guidance HUD banner & two-stage arming state machine
   private serveBanner?: HTMLElement;
+  private movementCalloutEl?: HTMLElement;
+  private currentMovementLabel = 'READY STANCE';
+  private currentStrokeLabel = '';
+  private strokeLabelTimer = 0;
+  private baselineShoulderSpan = 0.18;
+  private shoulderSpanSamples = 0;
+  private prevAvatarPos = new THREE.Vector3(0, 0, -4.2);
+  private avatarFootworkVel = new THREE.Vector3(0, 0, 0);
+  private lastMotionTimestamp = -1;
+  private prevWrist2DX = 0.5;
+  private prevWrist2DY = 0.5;
+  private hasPrevWrist2D = false;
+  private screenWristSpeedMps = 0;
+  private isDominantArmVisibleInCamera = true;
+  private isUpperBodyVisibleInCamera = true;
   private serveCooldownTimer = 0;
   private isServeArmed = false;
   private floorDropGraceTimer = 0;
@@ -889,7 +904,7 @@ export class BadmintonScene implements IGameScene {
     const predY = 1.35; // Ideal strike waist/chest plane height
 
     this.incomingTargetPos.set(
-      THREE.MathUtils.clamp(targetX, -0.80, 0.80),
+      THREE.MathUtils.clamp(targetX, -2.35, 2.35),
       THREE.MathUtils.clamp(predY, 0.75, 2.40),
       targetZ
     );
@@ -937,6 +952,9 @@ export class BadmintonScene implements IGameScene {
       return;
     }
 
+    this.incomingTargetPos.x = THREE.MathUtils.clamp(this.shuttlePos.x, -2.35, 2.35);
+    this.incomingTargetPos.y = THREE.MathUtils.clamp(this.shuttlePos.y, 0.85, 2.25);
+    this.incomingTargetPos.z = THREE.MathUtils.clamp(strikeZ, -5.2, -1.8);
     this.impactReticleGroup.visible = true;
     this.impactReticleGroup.position.copy(this.incomingTargetPos);
     this.impactReticleGroup.lookAt(this.camera.position);
@@ -1184,6 +1202,51 @@ export class BadmintonScene implements IGameScene {
       box-shadow: 0 4px 20px rgba(0, 242, 254, 0.25);
     `;
     this.container.appendChild(this.serveBanner);
+
+    // Live 4-Direction Footwork & Action Telemetry Badge (Top-Left Broadcast Widget)
+    this.movementCalloutEl = document.createElement('div');
+    this.movementCalloutEl.id = 'bm-movement-callout';
+    this.movementCalloutEl.style.cssText = `
+      position: absolute; top: 74px; left: 24px;
+      background: rgba(10, 15, 29, 0.85); border: 1.5px solid rgba(0, 242, 254, 0.45);
+      border-radius: 14px; padding: 8px 18px; color: #e2e8f0;
+      font-family: 'Outfit', 'Inter', sans-serif; font-size: 13px; font-weight: 800;
+      letter-spacing: 0.06em; display: flex; flex-direction: column; gap: 4px;
+      backdrop-filter: blur(12px); pointer-events: none; z-index: 32;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.55); transition: border-color 0.18s ease, box-shadow 0.18s ease;
+      min-width: 210px;
+    `;
+    this.updateMovementCalloutDOM();
+    this.container.appendChild(this.movementCalloutEl);
+  }
+
+  private updateMovementCalloutDOM(): void {
+    if (!this.movementCalloutEl) return;
+    const isFramingWarning = !this.isUpperBodyVisibleInCamera || !this.isDominantArmVisibleInCamera;
+    const isMovingDir = this.currentMovementLabel !== 'READY STANCE';
+    const hasStroke = !isFramingWarning && this.strokeLabelTimer > 0 && this.currentStrokeLabel.length > 0;
+    const borderColor = isFramingWarning
+      ? '#ef4444'
+      : hasStroke
+        ? '#f59e0b'
+        : (isMovingDir ? '#39ff14' : 'rgba(0, 242, 254, 0.45)');
+    const moveColor = isFramingWarning ? '#fca5a5' : (isMovingDir ? '#39ff14' : '#94a3b8');
+    const actionText = isFramingWarning
+      ? '⚠️ SHOW HAND IN CAMERA'
+      : (hasStroke ? this.currentStrokeLabel : (this.rallyState === 'READY_TO_SERVE' ? '🏸 SWING TO SERVE' : '🏸 RACKET READY'));
+    const actionColor = isFramingWarning ? '#f87171' : (hasStroke ? '#fbbf24' : '#00f2fe');
+
+    this.movementCalloutEl.style.borderColor = borderColor;
+    this.movementCalloutEl.innerHTML = `
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+        <span style="font-size:10px; color:#64748b; letter-spacing:0.1em;">FOOTWORK</span>
+        <span style="color:${moveColor}; font-weight:900;">${this.currentMovementLabel}</span>
+      </div>
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; border-top:1px solid rgba(255,255,255,0.08); padding-top:3px;">
+        <span style="font-size:10px; color:#64748b; letter-spacing:0.1em;">ACTION</span>
+        <span style="color:${actionColor}; font-weight:900;">${actionText}</span>
+      </div>
+    `;
   }
 
   private showServeBanner(text: string, state: 'amber' | 'ready' | 'opponent' = 'ready'): void {
@@ -2373,15 +2436,21 @@ export class BadmintonScene implements IGameScene {
 
   private isRacketInServeProximity(): boolean {
     const racketHeadPos = this.playerAvatar.getRacketHeadWorldPosition();
+    const wristPos = this.playerAvatar.getDominantWristWorldPosition();
 
-    // 1. Planar 2D distance on Camera projection plane (X and Y)
-    const distXY = Math.hypot(racketHeadPos.x - this.shuttlePos.x, racketHeadPos.y - this.shuttlePos.y);
+    // 1. Planar 2D distance on Camera projection plane (X and Y) from either racket head or wrist
+    const distHeadXY = Math.hypot(racketHeadPos.x - this.shuttlePos.x, racketHeadPos.y - this.shuttlePos.y);
+    const distWristXY = Math.hypot(wristPos.x - this.shuttlePos.x, wristPos.y - this.shuttlePos.y);
+    const distXY = Math.min(distHeadXY, distWristXY);
 
-    // 2. Generous Z-depth window (absorbs synthetic depth noise)
-    const distZ = Math.abs(racketHeadPos.z - this.shuttlePos.z);
+    // 2. Generous Z-depth window (absorbs monocular depth noise)
+    const distZ = Math.min(
+      Math.abs(racketHeadPos.z - this.shuttlePos.z),
+      Math.abs(wristPos.z - this.shuttlePos.z)
+    );
 
     // Criteria: racket passing through the serve pocket on a committed swing (forgiving proximity)
-    return distXY <= 1.40 && distZ <= 1.35;
+    return distXY <= 1.55 && distZ <= 1.50;
   }
 
   private isServeStrikeRegistered(wristSpeed = 0, swingSpeed = 0, userInitiated = false): boolean {
@@ -2389,11 +2458,13 @@ export class BadmintonScene implements IGameScene {
     if (this.serveCooldownTimer > 0) return false;
     // Explicit user click or spacebar ALWAYS serves
     if (userInitiated) return true;
+    // In webcam mode, never auto-fire serve if the player's dominant arm is outside the camera view
+    if (!this.isUsingMouse && !this.isDominantArmVisibleInCamera) return false;
     if (!this.isRacketInServeProximity()) return false;
 
-    // Must be an active, fast stroke (> 4.2 m/s / ~15 km/h) to distinguish from resting desk noise
-    const physicalSpeed = Math.max(wristSpeed, swingSpeed);
-    return physicalSpeed >= 4.2;
+    // Must be an active stroke (>= 2.15 m/s / ~7.7 km/h) to distinguish from resting noise while responsive to natural webcam serves
+    const physicalSpeed = Math.max(wristSpeed, swingSpeed, this.screenWristSpeedMps);
+    return physicalSpeed >= 2.15;
   }
 
   /**
@@ -2685,6 +2756,9 @@ export class BadmintonScene implements IGameScene {
     if (this.userSwingIntentTimer > 0) {
       this.userSwingIntentTimer = Math.max(0, this.userSwingIntentTimer - frameDt);
     }
+    if (this.strokeLabelTimer > 0) {
+      this.strokeLabelTimer = Math.max(0, this.strokeLabelTimer - frameDt);
+    }
     let vSwing = 0;
     let isUpwardSwing = false;
     let trackedWristVel: { x: number; y: number; z: number } | null = null;
@@ -2695,46 +2769,201 @@ export class BadmintonScene implements IGameScene {
       this.isUsingMouse = false;
       this.playerAvatar.update(motionFrame.worldLandmarks, this.dominantHand, frameDt);
 
-      // Lateral Movement (X): Map user's mirrored torso/hip root position to court width bounds
-      const normX = this.vectorNormalizer.getMirroredTorsoX(motionFrame.rawLandmarks);
-      const targetAvatarX = THREE.MathUtils.clamp(normX * 2.6, -2.9, 2.9);
+      // 0. Check Upper Body & Dominant Arm Visibility in Camera Viewport
+      const rawLms = motionFrame.rawLandmarks || motionFrame.worldLandmarks;
+      const domWristIdx = this.dominantHand === 'right' ? 16 : 15;
+      const domElbowIdx = this.dominantHand === 'right' ? 14 : 13;
+      const rawDomWrist = rawLms[domWristIdx];
+      const rawDomElbow = rawLms[domElbowIdx];
+      const rawLSh = rawLms[11];
+      const rawRSh = rawLms[12];
+      const rawLHip = rawLms[23];
+      const rawRHip = rawLms[24];
 
-      // Anchor player to standard BWF midcourt position (z = -4.2m)
+      const isJointVisibleIn2D = (lm: any, minVis = 0.50): boolean => {
+        if (!lm) return false;
+        const vis = lm.visibility ?? 0;
+        return vis >= minVis && lm.x >= 0.02 && lm.x <= 0.98 && lm.y >= 0.02 && lm.y <= 0.98;
+      };
+
+      const isLShVisible = isJointVisibleIn2D(rawLSh, 0.45);
+      const isRShVisible = isJointVisibleIn2D(rawRSh, 0.45);
+      this.isUpperBodyVisibleInCamera = isLShVisible && isRShVisible;
+      this.isDominantArmVisibleInCamera =
+        this.isUpperBodyVisibleInCamera &&
+        isJointVisibleIn2D(rawDomElbow, 0.45) &&
+        isJointVisibleIn2D(rawDomWrist, 0.50);
+
+      // 1. Lateral Movement (Left / Right): Map user's mirrored torso/hip root + active hand reach to full court width
+      let targetAvatarX = this.playerAvatar.group.position.x;
+      if (this.isUpperBodyVisibleInCamera) {
+        const normX = this.vectorNormalizer.getMirroredTorsoX(rawLms);
+        let handLateralReachX = 0;
+        if (this.isDominantArmVisibleInCamera && rawDomWrist && rawLSh && rawRSh) {
+          const torsoMid2DX = (rawLSh.x + rawRSh.x) * 0.5;
+          const neutralOffset = this.dominantHand === 'right' ? -0.04 : 0.04;
+          handLateralReachX = ((rawDomWrist.x - torsoMid2DX) - neutralOffset) * 1.45;
+        }
+        targetAvatarX = THREE.MathUtils.clamp(normX * 2.65 + handLateralReachX, -2.9, 2.9);
+      }
+
+      // 2. Front / Back Depth Movement (Z): Only track depth when full torso (both shoulders AND hips) is visible in frame
       let targetAvatarZ = -4.2;
+      const hasFullTorsoForDepth =
+        this.isUpperBodyVisibleInCamera &&
+        isJointVisibleIn2D(rawLHip, 0.45) &&
+        isJointVisibleIn2D(rawRHip, 0.45);
 
-      // Contextual lunge forward only when opponent hits a short net drop
-      const isShortDrop = this.rallyState === 'IN_PLAY' && this.shuttleVel.z < 0 && this.shuttlePos.z > -3.2 && this.shuttlePos.z < -1.2;
+      if (hasFullTorsoForDepth && rawLSh && rawRSh && rawLHip && rawRHip) {
+        const shSpan = Math.hypot(rawLSh.x - rawRSh.x, rawLSh.y - rawRSh.y);
+        const torsoSpan = Math.max(
+          shSpan,
+          Math.abs(((rawLHip.y + rawRHip.y) * 0.5) - ((rawLSh.y + rawRSh.y) * 0.5)) * 0.82
+        );
+
+        // Only calibrate baseline span when standing at normal distance (0.14 <= torsoSpan <= 0.36)
+        if (torsoSpan >= 0.14 && torsoSpan <= 0.36) {
+          if (this.shoulderSpanSamples < 25) {
+            this.baselineShoulderSpan = this.shoulderSpanSamples === 0
+              ? torsoSpan
+              : this.baselineShoulderSpan * 0.88 + torsoSpan * 0.12;
+            this.shoulderSpanSamples++;
+          } else if (Math.abs(torsoSpan - this.baselineShoulderSpan) < 0.025) {
+            this.baselineShoulderSpan = this.baselineShoulderSpan * 0.995 + torsoSpan * 0.005;
+          }
+        }
+
+        const baseSpan = THREE.MathUtils.clamp(this.baselineShoulderSpan, 0.16, 0.32);
+        const proximityRatio = torsoSpan / baseSpan;
+
+        if (proximityRatio > 1.08) {
+          // Player stepped forward toward camera -> move avatar toward net frontcourt (up to Z = -2.1m)
+          const fwdT = THREE.MathUtils.clamp((proximityRatio - 1.08) / 0.35, 0, 1);
+          targetAvatarZ = THREE.MathUtils.lerp(-4.2, -2.1, fwdT);
+        } else if (proximityRatio < 0.92) {
+          // Player stepped backward away from camera -> move avatar to deep backcourt baseline (down to Z = -5.4m)
+          const backT = THREE.MathUtils.clamp((0.92 - proximityRatio) / 0.22, 0, 1);
+          targetAvatarZ = THREE.MathUtils.lerp(-4.2, -5.4, backT);
+        }
+      }
+
+      // Contextual assist lunge forward when opponent hits a short net drop (ONLY when player's arm/upper body is visible)
+      const isShortDrop =
+        this.isDominantArmVisibleInCamera &&
+        this.rallyState === 'IN_PLAY' &&
+        this.shuttleVel.z < 0 &&
+        this.shuttlePos.z > -3.2 &&
+        this.shuttlePos.z < -1.2;
       if (isShortDrop) {
-        const lungeTargetZ = THREE.MathUtils.clamp(this.shuttlePos.z - 0.40, -4.2, -2.2);
+        const lungeTargetZ = THREE.MathUtils.clamp(this.shuttlePos.z - 0.35, -4.2, -2.1);
         targetAvatarZ = Math.max(targetAvatarZ, lungeTargetZ);
       }
 
-      this.playerZ = THREE.MathUtils.lerp(this.playerZ, targetAvatarZ, 0.15);
-      this.playerAvatar.group.position.x = THREE.MathUtils.lerp(this.playerAvatar.group.position.x, targetAvatarX, 0.28);
+      this.playerZ = THREE.MathUtils.lerp(this.playerZ, targetAvatarZ, 0.22);
+      this.playerAvatar.group.position.x = THREE.MathUtils.lerp(this.playerAvatar.group.position.x, targetAvatarX, 0.32);
       this.playerAvatar.group.position.z = this.playerZ;
 
-      const domWristIdx = this.dominantHand === 'right' ? 16 : 15;
+      // 3. Drive lower-body procedural footwork animations (split-steps, lunges, forward/back strides)
+      const instFootVelX = (this.playerAvatar.group.position.x - this.prevAvatarPos.x) / Math.max(0.008, frameDt);
+      const instFootVelZ = (this.playerAvatar.group.position.z - this.prevAvatarPos.z) / Math.max(0.008, frameDt);
+      this.avatarFootworkVel.lerp(new THREE.Vector3(instFootVelX, 0, instFootVelZ), 0.35);
+      this.prevAvatarPos.copy(this.playerAvatar.group.position);
 
-      // Calculate smoothed wrist velocity for shot classification, filtering out resting noise
+      const isLungingRight = this.isUpperBodyVisibleInCamera && (motionFrame.metrics?.isLungingRight || this.avatarFootworkVel.x < -0.75 || this.playerAvatar.group.position.x < -0.55);
+      const isLungingLeft = this.isUpperBodyVisibleInCamera && (motionFrame.metrics?.isLungingLeft || this.avatarFootworkVel.x > 0.75 || this.playerAvatar.group.position.x > 0.55);
+      const lungeDir: 'left' | 'right' | 'none' = isLungingRight ? 'right' : (isLungingLeft ? 'left' : 'none');
+      const isSplitStepping = this.isUpperBodyVisibleInCamera && Math.hypot(this.avatarFootworkVel.x, this.avatarFootworkVel.z) > 1.8;
+      this.playerAvatar.setFootworkKinematics(this.avatarFootworkVel, isSplitStepping, lungeDir);
+
+      // Classify live 4-Directional Footwork label (Left, Right, Front, Back)
+      const posX = this.playerAvatar.group.position.x;
+      const posZ = this.playerAvatar.group.position.z;
+      if (!this.isUpperBodyVisibleInCamera) {
+        this.currentMovementLabel = '⚠️ STEP BACK INTO VIEW';
+      } else if (!this.isDominantArmVisibleInCamera) {
+        this.currentMovementLabel = '⚠️ RAISE RACKET HAND';
+      } else if (hasFullTorsoForDepth && (this.avatarFootworkVel.z > 0.45 || posZ > -3.55)) {
+        this.currentMovementLabel = '⬆ MOVE FRONT (NET)';
+      } else if (hasFullTorsoForDepth && (this.avatarFootworkVel.z < -0.45 || posZ < -4.65)) {
+        this.currentMovementLabel = '⬇ MOVE BACK (BASELINE)';
+      } else if (this.avatarFootworkVel.x < -0.45 || posX < -0.45) {
+        this.currentMovementLabel = 'MOVE RIGHT ❯❯';
+      } else if (this.avatarFootworkVel.x > 0.45 || posX > 0.45) {
+        this.currentMovementLabel = '❮❮ MOVE LEFT';
+      } else {
+        this.currentMovementLabel = 'READY STANCE';
+      }
+
+      // 4. Measure true 2D planar wrist speed from camera frames ONLY when dominant wrist is genuinely visible in frame
+      const isNewCamFrame = motionFrame.timestamp !== this.lastMotionTimestamp;
+      if (!this.isDominantArmVisibleInCamera) {
+        this.hasPrevWrist2D = false;
+        this.screenWristSpeedMps = 0;
+        this.lastMotionTimestamp = motionFrame.timestamp;
+      } else if (rawDomWrist && isNewCamFrame) {
+        const camDt = this.lastMotionTimestamp > 0 && motionFrame.timestamp > this.lastMotionTimestamp
+          ? THREE.MathUtils.clamp((motionFrame.timestamp - this.lastMotionTimestamp) / 1000, 0.008, 0.12)
+          : Math.max(0.008, frameDt);
+        if (this.hasPrevWrist2D) {
+          const dx2d = rawDomWrist.x - this.prevWrist2DX;
+          const dy2d = rawDomWrist.y - this.prevWrist2DY;
+          const raw2dSpeed = (Math.hypot(dx2d, dy2d) / camDt) * 2.2; // Scale normalized viewport units to physical m/s equivalent
+          if (raw2dSpeed < 0.45) {
+            this.screenWristSpeedMps = THREE.MathUtils.lerp(this.screenWristSpeedMps, 0, 0.55);
+          } else {
+            this.screenWristSpeedMps = THREE.MathUtils.lerp(this.screenWristSpeedMps, raw2dSpeed, 0.55);
+          }
+        } else {
+          this.hasPrevWrist2D = true;
+          this.screenWristSpeedMps = 0;
+        }
+        this.prevWrist2DX = rawDomWrist.x;
+        this.prevWrist2DY = rawDomWrist.y;
+        this.lastMotionTimestamp = motionFrame.timestamp;
+      }
+
+      // Calculate smoothed wrist velocity for shot classification, strictly gated by dominant arm visibility
       const smoothedWristVel = this.playerAvatar.getSmoothedDominantWristVelocity();
       const rawWristVel = motionFrame.velocities?.[domWristIdx] || (this.dominantHand === 'right' ? motionFrame.metrics.rightWristVelocity : motionFrame.metrics.leftWristVelocity);
-      const combinedSpeed = Math.max(smoothedWristVel.length(), rawWristVel ? Math.hypot(rawWristVel.x, rawWristVel.y, rawWristVel.z) : 0);
+      const combinedSpeed = this.isDominantArmVisibleInCamera
+        ? Math.max(
+            smoothedWristVel.length(),
+            rawWristVel ? Math.hypot(rawWristVel.x, rawWristVel.y, rawWristVel.z) : 0,
+            this.screenWristSpeedMps
+          )
+        : 0;
       this.lastDebugWristSpeed = combinedSpeed;
-      this.lastDebugAction = motionFrame.activeAction;
+      this.lastDebugAction = this.isDominantArmVisibleInCamera ? motionFrame.activeAction : 'READY_STANCE';
 
-      if (combinedSpeed >= 1.0) { // Deadzone ambient resting jitter below 1.0 m/s (3.6 km/h)
+      if (this.isDominantArmVisibleInCamera && combinedSpeed >= 1.0) { // Deadzone ambient resting jitter below 1.0 m/s
         trackedWristVel = rawWristVel || { x: smoothedWristVel.x, y: smoothedWristVel.y, z: smoothedWristVel.z };
         vSwing = combinedSpeed;
-        isUpwardSwing = (trackedWristVel.y || 0) > 0.45;
+        isUpwardSwing = (trackedWristVel.y || 0) > 0.35;
       } else {
         trackedWristVel = { x: 0, y: 0, z: 0 };
         vSwing = 0;
         isUpwardSwing = false;
       }
 
-      // Avatar3D.update has already placed the racket directly on filtered
-      // MediaPipe landmark for dominant wrist. Do not replace that pose with a camera-plane
-      // target: doing so makes the racket appear fixed while the real hand moves.
+      // Trigger live visible arm swing animation & action label ONLY when dominant arm is visible and swinging
+      if (this.isDominantArmVisibleInCamera && combinedSpeed >= 1.85 && this.strokeLabelTimer <= 0.1) {
+        const wy = trackedWristVel?.y || 0;
+        const wx = trackedWristVel?.x || 0;
+        const isHighWrist = this.playerAvatar.getDominantWristWorldPosition().y > 1.55;
+        if (isHighWrist && wy < -0.25 && combinedSpeed >= 2.4) {
+          this.currentStrokeLabel = '💥 OVERHEAD SMASH';
+        } else if (wy > 0.30) {
+          this.currentStrokeLabel = '🏸 UNDERHAND CLEAR / LIFT';
+        } else if ((this.dominantHand === 'right' && wx < -0.25) || (this.dominantHand === 'left' && wx > 0.25)) {
+          this.currentStrokeLabel = '⚡ FOREHAND DRIVE';
+        } else if ((this.dominantHand === 'right' && wx > 0.25) || (this.dominantHand === 'left' && wx < -0.25)) {
+          this.currentStrokeLabel = '🔄 BACKHAND DRIVE';
+        } else {
+          this.currentStrokeLabel = '🏸 RACKET SWING';
+        }
+        this.strokeLabelTimer = 0.65;
+      }
+
       const dominantTarget = this.playerAvatar.getHandWorldPosition(this.dominantHand);
       this.activeRacketPos.copy(dominantTarget);
 
@@ -2752,7 +2981,7 @@ export class BadmintonScene implements IGameScene {
         this.trackedSupportHandPos.copy(sHand);
       }
     } else if (this.isUsingMouse) {
-      // Allow mouse / keyboard to move player across court within [-2.9, 2.9] and [-4.2, -1.7]
+      // Allow mouse / keyboard to move player across court within [-2.9, 2.9] and [-5.4, -1.7]
       const targetAvatarX = THREE.MathUtils.clamp(this.mouseRacketTarget.x * 0.85, -2.9, 2.9);
 
       let targetAvatarZ = this.playerZ;
@@ -2764,6 +2993,28 @@ export class BadmintonScene implements IGameScene {
 
       this.playerAvatar.group.position.x = THREE.MathUtils.lerp(this.playerAvatar.group.position.x, targetAvatarX, 0.28);
       this.playerAvatar.group.position.z = THREE.MathUtils.lerp(this.playerAvatar.group.position.z, targetAvatarZ, 0.18);
+
+      // Update footwork kinematics & movement label for keyboard/mouse mode too
+      const instFootVelX = (this.playerAvatar.group.position.x - this.prevAvatarPos.x) / Math.max(0.008, frameDt);
+      const instFootVelZ = (this.playerAvatar.group.position.z - this.prevAvatarPos.z) / Math.max(0.008, frameDt);
+      this.avatarFootworkVel.lerp(new THREE.Vector3(instFootVelX, 0, instFootVelZ), 0.35);
+      this.prevAvatarPos.copy(this.playerAvatar.group.position);
+      const lungeDir: 'left' | 'right' | 'none' = this.avatarFootworkVel.x < -0.6 ? 'right' : (this.avatarFootworkVel.x > 0.6 ? 'left' : 'none');
+      this.playerAvatar.setFootworkKinematics(this.avatarFootworkVel, false, lungeDir);
+
+      const posX = this.playerAvatar.group.position.x;
+      const posZ = this.playerAvatar.group.position.z;
+      if (this.avatarFootworkVel.z > 0.35 || posZ > -3.55) {
+        this.currentMovementLabel = '⬆ MOVE FRONT (NET)';
+      } else if (this.avatarFootworkVel.z < -0.35 || posZ < -4.65) {
+        this.currentMovementLabel = '⬇ MOVE BACK (BASELINE)';
+      } else if (this.avatarFootworkVel.x < -0.45 || posX < -0.45) {
+        this.currentMovementLabel = 'MOVE RIGHT ❯❯';
+      } else if (this.avatarFootworkVel.x > 0.45 || posX > 0.45) {
+        this.currentMovementLabel = '❮❮ MOVE LEFT';
+      } else {
+        this.currentMovementLabel = 'READY STANCE';
+      }
 
       vSwing = this.mouseSpeed;
       isUpwardSwing = this.mouseRacketTarget.y > 2.2;
@@ -2817,9 +3068,12 @@ export class BadmintonScene implements IGameScene {
     const wristPosition = this.playerAvatar.getDominantWristWorldPosition();
     const safeDelta = Math.max(0.008, frameDt);
     const rawWristVel = wristPosition.clone().sub(this.previousRacketPosition).divideScalar(safeDelta);
-    // Deadzone resting noise below 0.3 m/s (~1.1 km/h)
-    if (rawWristVel.length() < 0.3) {
+    // Deadzone resting noise below 0.3 m/s (~1.1 km/h), or zero out completely if arm is not visible in webcam
+    if ((!this.isUsingMouse && !this.isDominantArmVisibleInCamera) || rawWristVel.length() < 0.3) {
       rawWristVel.set(0, 0, 0);
+      if (!this.isUsingMouse && !this.isDominantArmVisibleInCamera) {
+        this.racketVelocity.set(0, 0, 0);
+      }
     }
     // EMA smoothing with alpha = 0.45 for snappy, instantaneous sweep response
     this.racketVelocity.lerp(rawWristVel, 0.45);
@@ -2854,9 +3108,10 @@ export class BadmintonScene implements IGameScene {
     // This gives: slow push ≈ 2–3 m/s → soft drop; hard swing ≈ 7–9 m/s → smash.
 
     if (this.rallyState === 'IN_PLAY' && this.lastHitter !== 'player') {
-      const inPlayerZone = this.shuttlePos.z <= -1.0 && this.shuttlePos.z >= -5.2 && this.shuttleVel.z < 0.3;
+      const inPlayerZone = this.shuttlePos.z <= -0.6 && this.shuttlePos.z >= -6.2 && this.shuttleVel.z < 0.35;
       if (inPlayerZone) {
         const currentRacketHead = this.playerAvatar.getRacketHeadWorldPosition();
+        const currentWristPos = this.playerAvatar.getDominantWristWorldPosition();
 
         // Build the two swept segments for this frame
         const racketStep = currentRacketHead.clone().sub(this.prevRacketHeadPos);
@@ -2874,13 +3129,22 @@ export class BadmintonScene implements IGameScene {
         const alignment = racketToShuttle.dot(racketDir);
 
         const directDist = currentRacketHead.distanceTo(this.shuttlePos);
+        const planarDistXY = Math.min(
+          Math.hypot(currentRacketHead.x - this.shuttlePos.x, currentRacketHead.y - this.shuttlePos.y),
+          Math.hypot(currentWristPos.x - this.shuttlePos.x, currentWristPos.y - this.shuttlePos.y)
+        );
+        const distZ = Math.abs(currentRacketHead.z - this.shuttlePos.z);
+
         const swingSpeedMps = racketStepLen / Math.max(0.008, frameDt);
         const wristSpeed = this.racketVelocity.length();
-        const effectiveSpeed = Math.max(swingSpeedMps, wristSpeed, motionSpeed);
+        const effectiveSpeed = Math.max(swingSpeedMps, wristSpeed, motionSpeed, this.screenWristSpeedMps);
 
-        // Generous physical stroke gate: accepts natural arm swings (>= 2.2 m/s) within 0.65m racket reach
-        const isDynamicSwing = effectiveSpeed >= 2.2 && (alignment > 0.30 || directDist <= 0.50) && closestApproach <= 0.65;
-        const isExplicitUserSwing = (this.userSwingIntentTimer > 0 || this.swingIntentTimer > 0) && directDist <= 0.90;
+        // Strict Arm Visibility Gate: in webcam mode, never register a dynamic swing unless the dominant arm is visibly inside the camera frame
+        const canWebcamSwing = this.isUsingMouse || this.isDominantArmVisibleInCamera;
+        const in3DReach = closestApproach <= 0.85 || directDist <= 0.85;
+        const in2DCylinderReach = planarDistXY <= 0.88 && distZ <= 1.50;
+        const isDynamicSwing = canWebcamSwing && effectiveSpeed >= 1.85 && (in3DReach || in2DCylinderReach || (alignment > 0.20 && closestApproach <= 1.05));
+        const isExplicitUserSwing = (this.userSwingIntentTimer > 0 || (canWebcamSwing && this.swingIntentTimer > 0)) && (directDist <= 1.25 || in2DCylinderReach);
 
         if (isDynamicSwing || isExplicitUserSwing) {
           // Cap player return speed to gentle, trackable rally speed (3.5 to 7.0 m/s)
@@ -2891,7 +3155,9 @@ export class BadmintonScene implements IGameScene {
           this.swingIntentTimer = 0;
           this.userSwingIntentTimer = 0;
           const isUpwardOrScoop = isUpwardSwing || isUnderhandScoop || swingVy > 0.35 || this.shuttlePos.y < 1.35;
-          this.executePlayerHit(currentRacketHead, outSpeed, isUpwardOrScoop);
+          // Strike from shuttle's live position blended with racket head for seamless visual connection
+          const contactPos = this.shuttlePos.clone().lerp(currentRacketHead, 0.35);
+          this.executePlayerHit(contactPos, outSpeed, isUpwardOrScoop);
         }
 
         // Advance racket head position for next frame's swept-volume computation
@@ -2965,9 +3231,8 @@ export class BadmintonScene implements IGameScene {
           // Trigger serve on active swing strike
           const motionWristSpeed = trackedWristVel ? Math.hypot(trackedWristVel.x, trackedWristVel.y, trackedWristVel.z) : 0;
           if (this.isServeStrikeRegistered(motionWristSpeed, vSwing, this.userSwingIntentTimer > 0)) {
-            const racketHeadPos = this.playerAvatar.getRacketHeadWorldPosition();
             this.userSwingIntentTimer = 0;
-            this.executePlayerServe(racketHeadPos);
+            this.executePlayerServe(this.shuttlePos.clone());
           }
         }
       } else {
@@ -3357,6 +3622,7 @@ export class BadmintonScene implements IGameScene {
     // 5. Incoming Impact Reticle & Dynamic Floor Landing Target
     this.updateImpactReticle();
     this.updateIncomingFloorRing();
+    this.updateMovementCalloutDOM();
 
     this.updateImpactFeedback(deltaTime);
 
@@ -3364,19 +3630,23 @@ export class BadmintonScene implements IGameScene {
   }
 
   public onAction(event: ActionEvent): void {
-    // Only register explicit high-velocity physical swings (> 3.5 m/s)
-    if (event.speedMps < 3.5) return;
+    // Only register explicit physical swings (> 2.2 m/s) when dominant arm is visible in camera
+    if (event.speedMps < 2.2) return;
+    if (!this.isUsingMouse && !this.isDominantArmVisibleInCamera) return;
+
+    this.currentStrokeLabel = `⚡ ${event.type.replace(/_/g, ' ')}`;
+    this.strokeLabelTimer = 0.75;
 
     if (this.rallyState === 'READY_TO_SERVE' && this.scoreState.currentServer === 1) {
       if (this.serveCooldownTimer <= 0 && this.isRacketInServeProximity()) {
-        this.executePlayerServe(this.shuttlePos);
+        this.executePlayerServe(this.shuttlePos.clone());
       }
       return;
     }
 
     if (this.rallyState === 'IN_PLAY' && this.lastHitter !== 'player') {
-      // Prime swing intent for 250ms without forcing an automatic hit
-      this.swingIntentTimer = 0.25;
+      // Prime swing intent for 350ms without forcing an automatic hit
+      this.swingIntentTimer = 0.35;
     }
   }
 
@@ -3512,7 +3782,10 @@ export class BadmintonScene implements IGameScene {
       racketLocalPos: racketLocalPos ? { x: racketLocalPos.x, y: racketLocalPos.y, z: racketLocalPos.z } : null,
       lastAction: this.lastDebugAction,
       wristSpeed: this.lastDebugWristSpeed,
-      dominantHand: this.dominantHand
+      dominantHand: this.dominantHand,
+      playerPos: this.playerAvatar ? { x: this.playerAvatar.group.position.x, y: this.playerAvatar.group.position.y, z: this.playerAvatar.group.position.z } : null,
+      movementLabel: this.currentMovementLabel,
+      strokeLabel: this.currentStrokeLabel
     };
   }
 
@@ -3564,6 +3837,10 @@ export class BadmintonScene implements IGameScene {
     if (this.serveBanner) {
       this.serveBanner.remove();
       this.serveBanner = undefined;
+    }
+    if (this.movementCalloutEl) {
+      this.movementCalloutEl.remove();
+      this.movementCalloutEl = undefined;
     }
     if (this.netHitBanner) {
       this.netHitBanner.remove();

@@ -397,16 +397,40 @@ export class MotionHUD {
 
     const torsoScreenX = lShoulder && rShoulder ? (lShoulder.x + rShoulder.x) * 0.5 : 0.5;
     const hipScreenY = lHip && rHip ? (lHip.y + rHip.y) * 0.5 : 0.68;
-    const isHandRaisedForPlay = domWrist ? domWrist.y < hipScreenY + 0.08 : false;
+    const isDomWristVisibleIn2D = Boolean(
+      domWrist &&
+      (domWrist.visibility ?? 0) >= 0.50 &&
+      domWrist.x >= 0.02 &&
+      domWrist.x <= 0.98 &&
+      domWrist.y >= 0.02 &&
+      domWrist.y <= 0.98
+    );
+    const isHipsVisibleIn2D = Boolean(
+      lHip && rHip &&
+      (lHip.visibility ?? 0) >= 0.45 &&
+      (rHip.visibility ?? 0) >= 0.45 &&
+      lHip.y <= 0.98 &&
+      rHip.y <= 0.98
+    );
+    const isHandRaisedForPlay = Boolean(isDomWristVisibleIn2D && domWrist && domWrist.y < hipScreenY + 0.08);
     const neutralHandOffset = isLeftDom ? 0.02 : -0.02;
-    const handReachFromNeutral = domWrist ? (domWrist.x - torsoScreenX) - neutralHandOffset : 0;
+    const handReachFromNeutral = isDomWristVisibleIn2D && domWrist ? (domWrist.x - torsoScreenX) - neutralHandOffset : 0;
 
-    const isBodySteppingRight = frame.metrics.isLungingRight || torsoScreenX < 0.36;
-    const isBodySteppingLeft = frame.metrics.isLungingLeft || torsoScreenX > 0.64;
+    const isBodySteppingRight = isHipsVisibleIn2D && (frame.metrics.isLungingRight || torsoScreenX < 0.36);
+    const isBodySteppingLeft = isHipsVisibleIn2D && (frame.metrics.isLungingLeft || torsoScreenX > 0.64);
+    const shoulderSpan = lShoulder && rShoulder ? Math.abs(lShoulder.x - rShoulder.x) : 0.22;
+    const isBodySteppingFront = isHipsVisibleIn2D && shoulderSpan > 0.28 && shoulderSpan <= 0.38;
+    const isBodySteppingBack = isHipsVisibleIn2D && shoulderSpan < 0.16 && shoulderSpan > 0.05;
     const isHandMovingRight = isHandRaisedForPlay && ((domWristVel && domWristVel.x < -0.45) || handReachFromNeutral < -0.09);
     const isHandMovingLeft = isHandRaisedForPlay && ((domWristVel && domWristVel.x > 0.45) || handReachFromNeutral > 0.09);
 
-    if (isBodySteppingRight) {
+    if (isBodySteppingFront) {
+      this.telemetryLunge.textContent = 'MOVE: ⬆ FRONT';
+      this.telemetryLunge.style.color = '#39ff14';
+    } else if (isBodySteppingBack) {
+      this.telemetryLunge.textContent = 'MOVE: ⬇ BACK';
+      this.telemetryLunge.style.color = '#39ff14';
+    } else if (isBodySteppingRight) {
       this.telemetryLunge.textContent = 'MOVE: RIGHT ❯❯';
       this.telemetryLunge.style.color = '#39ff14';
     } else if (isBodySteppingLeft) {
@@ -454,6 +478,14 @@ export class MotionHUD {
       this.postureBadge.textContent = '🙌 PAUSE GESTURE';
       this.postureBadge.style.background = 'rgba(255, 0, 85, 0.85)';
       this.postureBadge.style.color = '#fff';
+    } else if (isBodySteppingFront) {
+      this.postureBadge.textContent = '⬆ STEP FRONT (NET)';
+      this.postureBadge.style.background = 'rgba(57, 255, 20, 0.2)';
+      this.postureBadge.style.color = '#39ff14';
+    } else if (isBodySteppingBack) {
+      this.postureBadge.textContent = '⬇ STEP BACK (BASE)';
+      this.postureBadge.style.background = 'rgba(57, 255, 20, 0.2)';
+      this.postureBadge.style.color = '#39ff14';
     } else if (isBodySteppingRight) {
       this.postureBadge.textContent = 'STEP RIGHT ❯❯';
       this.postureBadge.style.background = 'rgba(57, 255, 20, 0.2)';
@@ -531,6 +563,10 @@ export class MotionHUD {
     ctx.strokeStyle = 'rgba(0, 242, 254, 0.65)';
     ctx.beginPath();
 
+    const isJointIn2DFrame = (p: any, minVis = 0.48): boolean => {
+      return Boolean(p && (p.visibility ?? 0) >= minVis && p.x >= 0.02 && p.x <= 0.98 && p.y >= 0.02 && p.y <= 0.98);
+    };
+
     for (const [i1, i2] of SKELETON_CONNECTIONS) {
       // Don't draw swinging arm in base pass (we highlight it separately)
       const isSwingingArm =
@@ -541,7 +577,7 @@ export class MotionHUD {
 
       const p1 = landmarks[i1];
       const p2 = landmarks[i2];
-      if (p1 && p2 && (p1.visibility ?? 1) > 0.3 && (p2.visibility ?? 1) > 0.3) {
+      if (isJointIn2DFrame(p1) && isJointIn2DFrame(p2)) {
         ctx.moveTo(p1.x * w, p1.y * h);
         ctx.lineTo(p2.x * w, p2.y * h);
       }
@@ -553,7 +589,7 @@ export class MotionHUD {
     const pElbow = landmarks[dominantElbow];
     const pWrist = landmarks[dominantWrist];
 
-    if (pShoulder && pElbow && pWrist && (pWrist.visibility ?? 1) > 0.3) {
+    if (isJointIn2DFrame(pShoulder) && isJointIn2DFrame(pElbow) && isJointIn2DFrame(pWrist, 0.50)) {
       ctx.save();
       ctx.lineWidth = 4.5;
       ctx.strokeStyle = '#39ff14';
@@ -571,7 +607,7 @@ export class MotionHUD {
     for (let i = 0; i < landmarks.length; i++) {
       const lm = landmarks[i];
       if (!lm) continue; // Guard against sparse landmark arrays
-      if ((lm.visibility ?? 1) > 0.3) {
+      if (isJointIn2DFrame(lm)) {
         const isSwingingWrist = i === dominantWrist;
         const isOtherWrist = i === (isLeft ? PoseLandmark.RIGHT_WRIST : PoseLandmark.LEFT_WRIST);
         
@@ -624,7 +660,16 @@ export class MotionHUD {
     const wrist = frame.rawLandmarks[wristIdx];
     const elbow = frame.rawLandmarks[elbowIdx];
 
-    if (!wrist || !elbow || (wrist.visibility ?? 1) < 0.3) return;
+    if (
+      !wrist ||
+      !elbow ||
+      (wrist.visibility ?? 0) < 0.50 ||
+      (elbow.visibility ?? 0) < 0.48 ||
+      wrist.x < 0.02 || wrist.x > 0.98 ||
+      wrist.y < 0.02 || wrist.y > 0.98
+    ) {
+      return;
+    }
 
     const wx = wrist.x * w;
     const wy = wrist.y * h;
@@ -701,7 +746,12 @@ export class MotionHUD {
       // Draw Virtual Shuttlecock in Non-Dominant Support Hand
       const supportWristIdx = isLeft ? PoseLandmark.RIGHT_WRIST : PoseLandmark.LEFT_WRIST;
       const sWrist = frame.rawLandmarks[supportWristIdx];
-      if (sWrist && (sWrist.visibility ?? 1) > 0.3) {
+      if (
+        sWrist &&
+        (sWrist.visibility ?? 0) >= 0.50 &&
+        sWrist.x >= 0.02 && sWrist.x <= 0.98 &&
+        sWrist.y >= 0.02 && sWrist.y <= 0.98
+      ) {
         this.renderVirtualShuttlecock(ctx, sWrist.x * w, sWrist.y * h, scale, headCenterX, headCenterY);
       }
     } else if (this.currentGameMode === 'tabletennis') {

@@ -1829,17 +1829,20 @@ export class Avatar3D {
     }
 
     // (2) Arm IK: Shoulder -> Elbow -> Wrist -> Racket Head
+    // Only update arm joints when elbow/wrist landmarks are genuinely visible in the camera frame (visibility >= 0.45)
     // Dominant Right Arm (screen-right / -X):
     const rawRElbow = landmarks[PoseLandmark.RIGHT_ELBOW];
     const rawRWrist = landmarks[PoseLandmark.RIGHT_WRIST];
-    if (rawRElbow && rawRightSh) {
+    const rElbowVis = rawRElbow?.visibility ?? 0;
+    const rWristVis = rawRWrist?.visibility ?? 0;
+    if (rawRElbow && rawRightSh && rElbowVis >= 0.45) {
       const relUpper = toThree(rawRElbow).sub(toThree(rawRightSh));
       const upperLen = THREE.MathUtils.clamp(relUpper.length(), 0.18, 0.35);
       const upperDir = relUpper.length() > 0.01 ? relUpper.normalize() : new THREE.Vector3(-0.3, -0.9, 0.1).normalize();
       const targetElbow = this.joints[PoseLandmark.RIGHT_SHOULDER].position.clone().addScaledVector(upperDir, upperLen);
       trackJoint(this.joints[PoseLandmark.RIGHT_ELBOW].position, targetElbow);
 
-      if (rawRWrist) {
+      if (rawRWrist && rWristVis >= 0.45) {
         const relForearm = toThree(rawRWrist).sub(toThree(rawRElbow));
         const forearmLen = THREE.MathUtils.clamp(relForearm.length(), 0.18, 0.35);
         const forearmDir = relForearm.length() > 0.01 ? relForearm.normalize() : new THREE.Vector3(-0.2, 0.8, 0.5).normalize();
@@ -1848,20 +1851,26 @@ export class Avatar3D {
         trackJoint(this.joints[PoseLandmark.RIGHT_WRIST].position, targetWrist);
         this.lastRightWrist.copy(this.joints[PoseLandmark.RIGHT_WRIST].position);
         this.hasRightWrist = true;
+      } else {
+        this.hasRightWrist = false;
       }
+    } else {
+      this.hasRightWrist = false;
     }
 
     // Support Left Arm (screen-left / +X):
     const rawLElbow = landmarks[PoseLandmark.LEFT_ELBOW];
     const rawLWrist = landmarks[PoseLandmark.LEFT_WRIST];
-    if (rawLElbow && rawLeftSh) {
+    const lElbowVis = rawLElbow?.visibility ?? 0;
+    const lWristVis = rawLWrist?.visibility ?? 0;
+    if (rawLElbow && rawLeftSh && lElbowVis >= 0.45) {
       const relUpper = toThree(rawLElbow).sub(toThree(rawLeftSh));
       const upperLen = THREE.MathUtils.clamp(relUpper.length(), 0.18, 0.35);
       const upperDir = relUpper.length() > 0.01 ? relUpper.normalize() : new THREE.Vector3(0.3, -0.9, 0.1).normalize();
       const targetElbow = this.joints[PoseLandmark.LEFT_SHOULDER].position.clone().addScaledVector(upperDir, upperLen);
       trackJoint(this.joints[PoseLandmark.LEFT_ELBOW].position, targetElbow);
 
-      if (rawLWrist) {
+      if (rawLWrist && lWristVis >= 0.45) {
         const relForearm = toThree(rawLWrist).sub(toThree(rawLElbow));
         const forearmLen = THREE.MathUtils.clamp(relForearm.length(), 0.18, 0.35);
         const forearmDir = relForearm.length() > 0.01 ? relForearm.normalize() : new THREE.Vector3(0.2, 0.8, 0.5).normalize();
@@ -1870,7 +1879,11 @@ export class Avatar3D {
         trackJoint(this.joints[PoseLandmark.LEFT_WRIST].position, targetWrist);
         this.lastLeftWrist.copy(this.joints[PoseLandmark.LEFT_WRIST].position);
         this.hasLeftWrist = true;
+      } else {
+        this.hasLeftWrist = false;
       }
+    } else {
+      this.hasLeftWrist = false;
     }
 
     // Fingers/hands relative to wrists
@@ -1976,11 +1989,17 @@ export class Avatar3D {
     // Exponential Moving Average (EMA) smoothing on wrist and racket velocities
     const currentDominantWristPos = this.joints[wristIdx].position.clone();
     const currentRacketWorldPos = this.getRacketWorldPosition();
+    const isDomArmVisible = dominantArm === 'right' ? this.hasRightWrist : this.hasLeftWrist;
 
     if (!this.isVelocitiesInitialized) {
       this.prevRightWristPos.copy(currentDominantWristPos);
       this.prevRacketWorldPos.copy(currentRacketWorldPos);
       this.isVelocitiesInitialized = true;
+    } else if (!isDomArmVisible) {
+      this.smoothedRightWristVel.set(0, 0, 0);
+      this.smoothedRacketVel.set(0, 0, 0);
+      this.prevRightWristPos.copy(currentDominantWristPos);
+      this.prevRacketWorldPos.copy(currentRacketWorldPos);
     } else {
       const safeDt = Math.max(0.008, frameDt);
       const rawWristVel = currentDominantWristPos.clone().sub(this.prevRightWristPos).divideScalar(safeDt);

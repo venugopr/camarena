@@ -74,10 +74,14 @@ export class ActionStateMachine {
     const localWrist = normalizedLandmarks[wristIdx];
     const localShoulder = normalizedLandmarks[shoulderIdx];
     const localWristVelX = Math3D.dot(wristVel, basis.right);
+    const wristWorld = worldLandmarks[wristIdx];
+    const isWristVisible = (wristWorld?.visibility ?? 0) >= 0.50;
 
     // Check lower-body lunges & active lateral hand movements (allow waist-level table tennis strokes above mid-thigh)
-    const isHandRaisedAboveHip = Boolean(localWrist && localWrist.y > -0.10);
-    if (metrics.isLungingLeft) {
+    const isHandRaisedAboveHip = Boolean(isWristVisible && localWrist && localWrist.y > -0.10);
+    if (!isWristVisible) {
+      this.currentAction = 'READY_STANCE';
+    } else if (metrics.isLungingLeft) {
       this.currentAction = 'LUNGE_LEFT';
     } else if (metrics.isLungingRight) {
       this.currentAction = 'LUNGE_RIGHT';
@@ -94,15 +98,14 @@ export class ActionStateMachine {
       return { activeAction: this.currentAction, lastEvent: this.lastActionEvent };
     }
 
-    // Never emit stroke events when the hand is hanging down below mid-thigh or moving below 1.6 m/s
-    if (!isHandRaisedAboveHip || wristSpeed < 1.6) {
+    // Never emit stroke events when the wrist is not visible in camera, hanging down below mid-thigh, or moving below 1.6 m/s
+    if (!isWristVisible || !isHandRaisedAboveHip || wristSpeed < 1.6) {
       return { activeAction: this.currentAction, lastEvent: this.lastActionEvent };
     }
 
     const elbowAngle = arm === 'right' ? metrics.rightElbowAngleDeg : metrics.leftElbowAngleDeg;
 
     // World height relative to shoulder
-    const wristWorld = worldLandmarks[wristIdx];
     const isWristAboveShoulder = localWrist.y > localShoulder.y + 0.15;
 
     // Downward velocity along torso vertical axis
